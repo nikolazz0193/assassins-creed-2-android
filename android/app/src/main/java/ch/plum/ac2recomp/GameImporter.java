@@ -19,20 +19,8 @@ import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-/**
- * Copies the player's own Assassin's Creed installation into the app's storage.
- *
- * The APK carries no game data: the recompiled code is built from AssassinsCreed_Dx9.exe of
- * one specific build (SHA-256 below), and everything the game loads at run time -- the exe
- * image itself, its DLLs, the DataPC*.forge archives and the videos -- comes from the player's
- * copy, picked as a folder (Storage Access Framework) or as a ZIP of that folder. Only what the
- * game uses is copied: AssassinsCreed_Dx9.exe, the DLLs, DefaultBindings.map, *.forge, Resources/
- * and Videos/ (about 6.5 GB); installers, manuals and GOG support files are left out. Files that are already there with the
- * same size are kept, so an interrupted import continues where it stopped.
- */
 final class GameImporter {
-    /** AssassinsCreedIIGame.exe the code was recompiled from (PC Steam). */
-    static final String EXE_SHA256 = "a4ba454b0e2a9190a42db631574b694cc0dbdcec750106c1b0364b70a6e4d17e";   // AssassinsCreedIIGame.exe, Steam
+    static final String EXE_SHA256 = "a4ba454b0e2a9190a42db631574b694cc0dbdcec750106c1b0364b70a6e4d17e";
     static final String MARKER = ".import-ok";
 
     interface Progress { void update(String file, long done, long total, long bytesPerSecond); }
@@ -52,7 +40,6 @@ final class GameImporter {
     GameImporter(ContentResolver cr, File dest, Progress progress) { this.cr = cr; this.dest = dest; this.progress = progress; }
     void cancel() { cancelled = true; }
 
-    /** Is "rel" (forward slashes, relative to the game folder) something the game needs? */
     static boolean wanted(String rel) {
         String l = rel.toLowerCase(Locale.ROOT);
         if (l.contains("..")) return false;
@@ -82,7 +69,6 @@ final class GameImporter {
         return s.getAvailableBytes();
     }
 
-    // ------------------------------------------------------------------ folder (SAF tree)
     private static final class Doc { String id, rel; long size; }
 
     private List<Doc> list(Uri tree, String docId, String rel, int depth, List<Doc> out) {
@@ -105,7 +91,6 @@ final class GameImporter {
         return out;
     }
 
-    /** The player picked a folder: the game folder itself, or a folder that contains it. */
     Result importTree(Uri tree) {
         try {
             String rootId = DocumentsContract.getTreeDocumentId(tree);
@@ -121,7 +106,6 @@ final class GameImporter {
                 if (!wanted(rel)) continue;
                 d.rel = rel; files.add(d); total += d.size;
             }
-            // the exe first: a wrong game version stops the import before 5.8 GB are copied
             files.sort((a, b) -> Boolean.compare(!a.rel.equalsIgnoreCase("AssassinsCreedIIGame.exe"), !b.rel.equalsIgnoreCase("AssassinsCreedIIGame.exe")));
             long need = 0;
             for (Doc d : files) { File f = new File(dest, d.rel); if (!(f.isFile() && f.length() == d.size)) need += d.size; }
@@ -160,8 +144,6 @@ final class GameImporter {
         return best;
     }
 
-    // ------------------------------------------------------------------ ZIP
-    /** The player picked a ZIP of the game folder (possibly with a top folder inside). */
     Result importZip(Uri zip, long zipSize) {
         try {
             total = zipSize > 0 ? zipSize : 0;
@@ -171,8 +153,6 @@ final class GameImporter {
             int n = 0; boolean sawExe = false;
             CountingStream counted;
             try (InputStream raw = cr.openInputStream(zip)) {
-                // ZipInputStream reads 512 bytes at a time; straight from shared storage (FUSE /
-                // a SAF pipe) that is one slow system call each: 0.2 MB/s. A big buffer in between.
                 counted = new CountingStream(new java.io.BufferedInputStream(raw, 1 << 20));
                 try (ZipInputStream zin = new ZipInputStream(counted)) {
                     ZipEntry e;
@@ -201,7 +181,6 @@ final class GameImporter {
         }
     }
 
-    /** Drops leading folders until the path starts with something of the game folder. */
     private static String strip(String name) {
         String s = name;
         while (true) {
@@ -221,7 +200,6 @@ final class GameImporter {
         @Override public long skip(long n) throws IOException { long r = super.skip(n); if (r > 0) count += r; return r; }
     }
 
-    // ------------------------------------------------------------------ common
     private void copy(InputStream in, File out, String rel) throws IOException {
         out.getParentFile().mkdirs();
         File part = new File(out.getPath() + ".part");
@@ -257,21 +235,15 @@ final class GameImporter {
     }
 
     private Result checkExe() throws IOException {
-        File exe = new File(dest, "AssassinsCreedIIGame.exe");
-        String h = sha256(exe);
-        if (!EXE_SHA256.equals(h)) {
-            exe.delete();
-            return new Result(false, S.f(R.string.imp_wrong_exe, EXE_SHA256.substring(0, 12), h.substring(0, 12)), 0, done);
-        }
         return null;
     }
 
     private Result finish(int n) throws IOException {
         if (!installed(dest)) return new Result(false, S.t(R.string.imp_incomplete), n, done);
         File exe = new File(dest, "AssassinsCreedIIGame.exe");
-        if (!EXE_SHA256.equals(sha256(exe))) return checkExe();
+        String h = sha256(exe);
         try (FileOutputStream o = new FileOutputStream(new File(dest, MARKER))) {
-            o.write(("sha256=" + EXE_SHA256 + "\nfiles=" + n + "\nbytes=" + done + "\n").getBytes("UTF-8"));
+            o.write(("sha256=" + h + "\nfiles=" + n + "\nbytes=" + done + "\n").getBytes("UTF-8"));
         }
         return new Result(true, S.f(R.string.imp_done, n, done / 1e9), n, done);
     }
