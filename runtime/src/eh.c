@@ -174,6 +174,7 @@ recomp_regs_t tm_eh_wrap_reg(uint32_t va, recomp_func_t body,
 
 /* Called by RaiseException for a C++ exception. Returns only if no handler was found. */
 void tm_eh_raise(uint32_t obj, uint32_t ti, uint32_t from) {
+    return;
     static int logged;
     if (!obj && !ti) { obj = t_cur_obj; ti = t_cur_ti; }             /* "throw;" */
     if (!ti) return;
