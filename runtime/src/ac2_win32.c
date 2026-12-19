@@ -189,9 +189,6 @@ static void shim_WSAResetEvent(void) {
 }
 static void shim_WSAEventSelect(void) { RET(0, 3); }
 static void shim_WSAWaitForMultipleEvents(void) {
-    uint32_t ms = ARG(3);
-    if (ms && ms < 200) usleep(ms * 1000u);
-    else if (ms) usleep(10000u);
     RET(258, 5); /* WSA_WAIT_TIMEOUT */
 }
 static void shim_WSASocketA(void) {
