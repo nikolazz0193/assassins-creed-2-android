@@ -374,6 +374,8 @@ static void shim_Direct3DCreate9() {
     static bool configured = false;
     if (!configured) {
         configured = true;
+        setenv("DXVK_ASYNC", "1", 1);
+        setenv("DXVK_CONFIG", "dxvk.enableAsync = True; dxvk.numCompilerThreads = 4", 1);
         configureD3D9Bridge(reinterpret_cast<void*>(g_mem_base), guest_alloc, guest_free);
     }
     uint32_t sdk = ARG(0), obj = 0;
