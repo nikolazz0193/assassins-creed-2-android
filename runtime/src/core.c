@@ -588,6 +588,7 @@ typedef struct tm_waiter {
     int granted;                  /* machine lock: ownership was handed to this waiter */
     int priority;                 /* Win32 thread priority (higher runs first, e.g. DARE audio) */
     uint64_t enqueue_grant;       /* g_mach_grants when queued (anti-starvation aging) */
+    int is_main;                  /* the frame (Present) thread: favoured in the machine queue */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -612,7 +613,8 @@ static uint64_t g_mach_grants;
 static __thread uint64_t t_diag_ns[4];
 static __thread int g_diag = -1;
 static __thread int t_measure_wait;
-void tm_measure_machine_wait(void) { t_measure_wait = 1; t_diag_ns[0] = 0; }
+static __thread int t_is_main;     /* set on the thread that calls tm_measure_machine_wait (the Present thread) */
+void tm_measure_machine_wait(void) { t_measure_wait = 1; t_is_main = 1; t_diag_ns[0] = 0; }
 int tm_diag_on(void) {
     if (g_diag < 0) { const char *e = getenv("TM_FRAME_LOG"); g_diag = e && *e && atoi(e) > 0 ? atoi(e) : 0; }
     return g_diag;
@@ -620,16 +622,98 @@ int tm_diag_on(void) {
 void tm_diag_add(int kind, uint64_t ns) { t_diag_ns[kind & 3] += ns; }
 uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[kind & 3] = 0; return v; }
 
+/* ---- Machine lock statistics: who holds the machine and who waits for it ----
+ * Every 10 s one "lockstat" line per guest thread: time it held the machine, time it waited for
+ * it, number of turns and average length of a turn. Measurement only, it changes no scheduling. */
+#define LS_MAX 32
+struct ls_entry { atomic_uint tid; atomic_ullong hold_ns, wait_ns; atomic_uint turns; };
+static struct ls_entry g_ls[LS_MAX];
+static atomic_int g_ls_n;
+static __thread int t_ls_slot = -2;
+static __thread uint64_t t_ls_acq;
+static uint64_t g_ls_last;                     /* guarded by g_mach_mu */
+static int ls_slot(void) {
+    if (t_ls_slot == -2) {
+        int i = atomic_fetch_add_explicit(&g_ls_n, 1, memory_order_relaxed);
+        if (i < LS_MAX) { atomic_store_explicit(&g_ls[i].tid, (unsigned)tm_thread_id(), memory_order_relaxed); t_ls_slot = i; }
+        else t_ls_slot = -1;
+    }
+    return t_ls_slot;
+}
+static void ls_report(uint64_t span_ns) {
+    int n = atomic_load_explicit(&g_ls_n, memory_order_relaxed);
+    if (n > LS_MAX) n = LS_MAX;
+    for (int i = 0; i < n; i++) {
+        uint64_t h = atomic_exchange_explicit(&g_ls[i].hold_ns, 0, memory_order_relaxed);
+        uint64_t w = atomic_exchange_explicit(&g_ls[i].wait_ns, 0, memory_order_relaxed);
+        unsigned t = atomic_exchange_explicit(&g_ls[i].turns, 0, memory_order_relaxed);
+        if (!t && !w) continue;
+        TM_INFO("lockstat thread %u: held %.0f ms (%.0f%%), waited %.0f ms (%.0f%%), %u turns, %.0f us per turn",
+                (unsigned)atomic_load_explicit(&g_ls[i].tid, memory_order_relaxed), h / 1e6, 100.0 * h / span_ns,
+                w / 1e6, 100.0 * w / span_ns, t, t ? h / 1e3 / t : 0.0);
+    }
+}
+
+/* ---- Prime-core pinning ----
+ * Only one guest thread runs at a time, so all of them together can never use more than one core's
+ * worth of CPU. Pin every guest thread to the fastest cores (highest cpuinfo_max_freq) so that the
+ * single running thread, and every hand-over of the machine lock, stays on a fast core.
+ * AC_PIN_PRIME=0 disables it. If cpufreq cannot be read, nothing is pinned. */
+static cpu_set_t g_prime_set;
+static int g_prime_state;                      /* 1 = pin, -1 = do not pin */
+static pthread_once_t g_prime_once = PTHREAD_ONCE_INIT;
+static __thread char t_pinned;
+static void prime_detect(void) {
+    const char *e = getenv("AC_PIN_PRIME");
+    if (e && *e == '0') { g_prime_state = -1; TM_INFO("prime cores: disabled by AC_PIN_PRIME=0"); return; }
+    long f[64] = {0}, best = 0;
+    int n = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        long v = 0;
+        if (fscanf(fp, "%ld", &v) != 1) v = 0;
+        fclose(fp);
+        f[i] = v;
+        if (v > best) best = v;
+    }
+    if (best <= 0) { g_prime_state = -1; TM_INFO("prime cores: cpufreq not readable, no pinning"); return; }
+    CPU_ZERO(&g_prime_set);
+    int cnt = 0;
+    for (int i = 0; i < n; i++) if (f[i] == best) { CPU_SET(i, &g_prime_set); cnt++; }
+    if (cnt == 0 || cnt == n) { g_prime_state = -1; TM_INFO("prime cores: all %d CPUs equal, no pinning", n); return; }
+    g_prime_state = 1;
+    TM_INFO("prime cores: %d of %d CPUs at %ld kHz, guest threads will be pinned to them", cnt, n, best);
+}
+static void prime_pin_self(void) {
+    pthread_once(&g_prime_once, prime_detect);
+    if (g_prime_state > 0) {
+        int r = sched_setaffinity(0, sizeof g_prime_set, &g_prime_set);
+        TM_INFO("guest thread %u pinned to prime cores: %s", (unsigned)tm_thread_id(), r == 0 ? "ok" : "failed");
+    }
+}
+
 extern int tm_thread_priority(void);
 int tm_machine_held(void) { return t_holds != 0; }
 void tm_machine_lock(void) {
     if (!tm_cpu_bound()) tm_cpu_bind();           /* first guest activity of this host thread */
+    if (!t_pinned) { t_pinned = 1; prime_pin_self(); }
     if (t_holds) tm_fatal("machine lock re-entered");
+    const int ls = ls_slot();
     pthread_mutex_lock(&g_mach_mu);
     if (!g_mach_held) g_mach_held = 1;
     else {
         tm_waiter *w = waiter_self();
         w->granted = 0; w->next = NULL; w->priority = tm_thread_priority();
+        /* The thread that renders the frame queues ahead of normal-priority workers: every turn it
+         * waits is added straight to the frame time (up to 40 ms per frame in the logs). Audio and
+         * other higher-priority threads still go first, and the aging below still bounds how long
+         * any worker can be bypassed. */
+        w->is_main = t_is_main;
+        if (t_is_main && w->priority < 1) w->priority = 1;
         w->enqueue_grant = g_mach_grants;
         /* Priority-ordered FIFO: high-priority threads (e.g. DARE audio streaming)
          * jump ahead of normal/low-priority waiters so audio buffers never starve
@@ -649,18 +733,29 @@ void tm_machine_lock(void) {
             if (!w->next) g_mach_tail = w;
         }
         atomic_fetch_add_explicit(&g_mach_waiters, 1, memory_order_release);
-        uint64_t t0 = (g_diag > 0 || t_measure_wait) ? tm_now_ns() : 0;
+        uint64_t t0 = tm_now_ns();
         while (!w->granted) pthread_cond_wait(&w->cv, &g_mach_mu);
-        if (t0) t_diag_ns[0] += tm_now_ns() - t0;
+        uint64_t tw = tm_now_ns() - t0;
+        if (g_diag > 0 || t_measure_wait) t_diag_ns[0] += tw;
+        if (ls >= 0) atomic_fetch_add_explicit(&g_ls[ls].wait_ns, tw, memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_mach_mu);
     t_holds = 1;
+    t_ls_acq = tm_now_ns();
 }
 
 void tm_machine_unlock(void) {
     if (!t_holds) tm_fatal("machine lock released without being held");
+    const uint64_t ls_now = tm_now_ns();
+    if (t_ls_slot >= 0 && t_ls_acq) {
+        atomic_fetch_add_explicit(&g_ls[t_ls_slot].hold_ns, ls_now - t_ls_acq, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_ls[t_ls_slot].turns, 1, memory_order_relaxed);
+    }
     t_holds = 0;
+    uint64_t ls_span = 0;
     pthread_mutex_lock(&g_mach_mu);
+    if (!g_ls_last) g_ls_last = ls_now;
+    else if (ls_now - g_ls_last >= 10000000000ull) { ls_span = ls_now - g_ls_last; g_ls_last = ls_now; }
     tm_waiter *w = g_mach_head;
     if (w) {                                      /* stays held: it now belongs to w */
         /* Anti-starvation aging: if a queued lower-priority waiter (such as the
@@ -668,10 +763,11 @@ void tm_machine_unlock(void) {
          * by >= 4 grants, promote the oldest waiting thread ahead of g_mach_head,
          * EXCEPT never preempt a TIME_CRITICAL audio thread (priority >= 15). */
         tm_waiter *pick = w, *pick_prev = NULL;
+        const uint64_t age_need = w->is_main ? 8u : 4u;   /* the frame thread may bypass a worker a little longer */
         if (w->priority < 15) {
             tm_waiter *prev = w, *cur = w->next;
             while (cur) {
-                if ((g_mach_grants - cur->enqueue_grant) >= 4u && cur->enqueue_grant < pick->enqueue_grant) {
+                if ((g_mach_grants - cur->enqueue_grant) >= age_need && cur->enqueue_grant < pick->enqueue_grant) {
                     pick = cur;
                     pick_prev = prev;
                 }
@@ -693,6 +789,7 @@ void tm_machine_unlock(void) {
         pthread_cond_signal(&pick->cv);
     } else g_mach_held = 0;
     pthread_mutex_unlock(&g_mach_mu);
+    if (ls_span) ls_report(ls_span);
 }
 
 int tm_machine_yield(void) {
