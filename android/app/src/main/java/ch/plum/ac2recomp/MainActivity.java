@@ -697,6 +697,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         File user = userDir();
         File temp = new File(getCacheDir(), "temp");
         user.mkdirs(); temp.mkdirs();
+                // Caché de shaders persistente (contra tirones)
+        File mesaCache = new File(user, "mesa-cache");
+        mesaCache.mkdirs();
+        if (!envs.contains(";MESA_SHADER_CACHE_DIR=")) nativeSetEnv("MESA_SHADER_CACHE_DIR", mesaCache.getAbsolutePath());
+        if (!envs.contains(";MESA_SHADER_CACHE_MAX_SIZE=")) nativeSetEnv("MESA_SHADER_CACHE_MAX_SIZE", "2G");
+        // dxvk.conf propio, salvo que se pase uno por intent ("dxvk_conf")
+        if (getIntent().getStringExtra("dxvk_conf") == null) {
+            try {
+                File conf = new File(user, "dxvk.conf");
+                try (FileOutputStream fo = new FileOutputStream(conf)) {
+                    fo.write("dxvk.numCompilerThreads = 6\n".getBytes("UTF-8"));
+                }
+                nativeSetEnv("DXVK_CONFIG_FILE", conf.getAbsolutePath());
+            } catch (Exception e) { Log.e(TAG, "dxvk.conf", e); }
+        }
         status.setText("Starting AssassinsCreedIIGame.exe ...");
         // Report the controllers as connected from the start (handhelds have one built in):
         // the engine only looks for newly connected XInput pads now and then, so a
