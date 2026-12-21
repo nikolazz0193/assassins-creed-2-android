@@ -57,6 +57,13 @@ static bool g_paused = false;
  * (DXVK submission + waiting for a swap-chain image / vsync). */
 static uint64_t ft_now() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static uint64_t ft_prev_end, ft_start, ft_cpu, ft_present, ft_win_start; static uint32_t ft_frames;
+/* Time spent inside the D3D9 bridge (DXVK) per frame, in total and per IDirect3DDevice9 method.
+ * Measurement only; every guest D3D call runs with the machine lock held, so no atomics needed. */
+static uint64_t g_d3d_ns, g_d3d_calls, g_dev_ns[160], g_dev_calls[160];
+static inline void d3d_account(uint32_t kind, uint32_t method, uint64_t ns) {
+    g_d3d_ns += ns; g_d3d_calls++;
+    if (kind == 2 && method < 160) { g_dev_ns[method] += ns; g_dev_calls[method]++; }
+}
 #ifdef __ANDROID__
 /* Android ADPF (APerformanceHintManager, API 31+, resolved via dlsym so API 29 stays supported):
  * tells the SoC PowerHAL our frame budget (16.67 ms at 60 fps) and actual CPU work time per frame
@@ -126,6 +133,22 @@ static void after_present() {
             acBridgeLockStats(&lns, &lin, &lout, &lk, &lsh);
             TM_INFO("buffer locks: %.0f per frame (%.0f shadowed), copied in %.1f KB, out %.1f KB, %.2f ms per frame", double(lk) / ft_frames,
                     double(lsh) / ft_frames, lin / 1024.0 / ft_frames, lout / 1024.0 / ft_frames, lns / 1e6 / ft_frames);
+            {
+                char top[300]; int n = 0; top[0] = 0;
+                bool used[160] = {};
+                for (int r = 0; r < 5; r++) {
+                    int best = -1;
+                    for (int m = 0; m < 160; m++) if (!used[m] && g_dev_calls[m] && (best < 0 || g_dev_ns[m] > g_dev_ns[best])) best = m;
+                    if (best < 0) break;
+                    used[best] = true;
+                    n += snprintf(top + n, sizeof top - (size_t)n, " m%d=%.1fms(%.0f calls)", best,
+                                  g_dev_ns[best] / 1e6 / ft_frames, double(g_dev_calls[best]) / ft_frames);
+                }
+                TM_INFO("D3D bridge: %.0f calls per frame, %.1f ms per frame; top device methods per frame:%s",
+                        double(g_d3d_calls) / ft_frames, g_d3d_ns / 1e6 / ft_frames, top);
+                g_d3d_ns = g_d3d_calls = 0;
+                memset(g_dev_ns, 0, sizeof g_dev_ns); memset(g_dev_calls, 0, sizeof g_dev_calls);
+            }
             ft_cpu = ft_present = 0; ft_frames = 0; ft_win_start = end;
         }
         ft_prev_end = end;
@@ -293,7 +316,9 @@ __attribute__((visibility("hidden"))) recomp_regs_t acD3D9CallBridgeReg(
     }
     const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(l_esp + 4u) + g_mem_base);
     uint32_t count = 0;
+    const uint64_t d3d_t0 = ft_now();
     uint32_t res = dispatchGuestD3D9(kMethodBase + (kind << 12) + (method << 4), args, &count);
+    d3d_account(kind, method, ft_now() - d3d_t0);
     recomp_regs_t r;
     r.lo = recomp_v4u32{res, l_ecx, l_edx, l_esp + 4u + (count << 2)};
     r.hi = recomp_v4u32{l_ebx, l_esi, l_edi, l_ebp};
@@ -328,7 +353,9 @@ __attribute__((visibility("hidden"))) void acD3D9CallBridge(uint32_t kind, uint3
     recomp_cpu_t* cpu = RECOMP_CPU_GLOBAL;
     const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(cpu->c_esp + 4u) + g_mem_base);
     uint32_t count = 0;
+    const uint64_t d3d_t0 = ft_now();
     cpu->c_eax = dispatchGuestD3D9(kMethodBase + (kind << 12) + (method << 4), args, &count);
+    d3d_account(kind, method, ft_now() - d3d_t0);
     cpu->c_esp += 4u + (count << 2);
 }
 

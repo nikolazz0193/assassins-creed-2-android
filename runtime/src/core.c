@@ -626,7 +626,8 @@ uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[ki
  * Every 10 s one "lockstat" line per guest thread: time it held the machine, time it waited for
  * it, number of turns and average length of a turn. Measurement only, it changes no scheduling. */
 #define LS_MAX 32
-struct ls_entry { atomic_uint tid; atomic_ullong hold_ns, wait_ns; atomic_uint turns; };
+extern uint32_t tm_thread_start_va(void);
+struct ls_entry { atomic_uint tid, start; atomic_ullong hold_ns, wait_ns; atomic_uint turns; };
 static struct ls_entry g_ls[LS_MAX];
 static atomic_int g_ls_n;
 static __thread int t_ls_slot = -2;
@@ -648,8 +649,9 @@ static void ls_report(uint64_t span_ns) {
         uint64_t w = atomic_exchange_explicit(&g_ls[i].wait_ns, 0, memory_order_relaxed);
         unsigned t = atomic_exchange_explicit(&g_ls[i].turns, 0, memory_order_relaxed);
         if (!t && !w) continue;
-        TM_INFO("lockstat thread %u: held %.0f ms (%.0f%%), waited %.0f ms (%.0f%%), %u turns, %.0f us per turn",
-                (unsigned)atomic_load_explicit(&g_ls[i].tid, memory_order_relaxed), h / 1e6, 100.0 * h / span_ns,
+        TM_INFO("lockstat thread %u start %08X: held %.0f ms (%.0f%%), waited %.0f ms (%.0f%%), %u turns, %.0f us per turn",
+                (unsigned)atomic_load_explicit(&g_ls[i].tid, memory_order_relaxed),
+                (unsigned)atomic_load_explicit(&g_ls[i].start, memory_order_relaxed), h / 1e6, 100.0 * h / span_ns,
                 w / 1e6, 100.0 * w / span_ns, t, t ? h / 1e3 / t : 0.0);
     }
 }
@@ -747,6 +749,11 @@ void tm_machine_lock(void) {
 void tm_machine_unlock(void) {
     if (!t_holds) tm_fatal("machine lock released without being held");
     const uint64_t ls_now = tm_now_ns();
+    if (t_ls_slot >= 0 && !atomic_load_explicit(&g_ls[t_ls_slot].tid, memory_order_relaxed)) {
+        /* the thread id is only known once the thread is bound, after its first lock */
+        atomic_store_explicit(&g_ls[t_ls_slot].tid, (unsigned)tm_thread_id(), memory_order_relaxed);
+        atomic_store_explicit(&g_ls[t_ls_slot].start, (unsigned)tm_thread_start_va(), memory_order_relaxed);
+    }
     if (t_ls_slot >= 0 && t_ls_acq) {
         atomic_fetch_add_explicit(&g_ls[t_ls_slot].hold_ns, ls_now - t_ls_acq, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_ls[t_ls_slot].turns, 1, memory_order_relaxed);

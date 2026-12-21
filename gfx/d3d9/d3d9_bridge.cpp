@@ -305,7 +305,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         case 82:{
             *argumentCount=7;
             static uint32_t dipYieldCounter=0;
-            if((++dipYieldCounter&63u)==0u)tm_machine_yield();
+            if((++dipYieldCounter&1023u)==0u)tm_machine_yield();
             return device->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(args[1]),int32_t(args[2]),args[3],args[4],args[5],args[6]);
         }
         case 87:*argumentCount=2;return device->SetVertexDeclaration(nativeObject<IDirect3DVertexDeclaration9>(args[1]));

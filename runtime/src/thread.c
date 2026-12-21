@@ -48,6 +48,7 @@ tm_thread *tm_thread_self(void) { return T_SELF_OK ? t_self : NULL; }
 uint32_t tm_thread_teb(void) { return T_SELF_OK && t_self ? t_self->teb : 0; }
 uint32_t tm_thread_id(void) { return T_SELF_OK && t_self ? t_self->tid : 0; }
 int tm_thread_priority(void) { return T_SELF_OK && t_self ? t_self->priority : 0; }
+uint32_t tm_thread_start_va(void) { return T_SELF_OK && t_self ? t_self->start : 0; }
 void tm_boost_self_priority(int prio) { if (T_SELF_OK && t_self && t_self->priority < prio) t_self->priority = prio; }
 uint32_t tm_peb(void) { return g_peb; }
 uint32_t tm_get_last_error(void) { return T_SELF_OK && t_self ? rd32(t_self->teb + 0x34) : 0; }
@@ -298,6 +299,93 @@ static void watchdog_start(void) {
     pthread_t t; pthread_create(&t, NULL, watchdog_main, cfg); pthread_detach(t);
 }
 
+#ifdef RECOMP_CPU_STRUCT
+/* Sampling profiler of the machine lock holder: every ~2 ms record which guest thread holds the
+ * machine and which guest function it is in (c_cur_func, the last function entered). About every
+ * 20 s one "prof" line per thread that used at least 5 % of the run time, with its top functions.
+ * Measurement only. TM_PROFILE=0 turns it off. */
+#define SMP_SLOTS 512
+typedef struct { uint32_t tid, fn, n; } smp_e;
+static smp_e g_smp[SMP_SLOTS];
+static uint32_t g_smp_total;
+
+static void smp_add(uint32_t tid, uint32_t fn) {
+    uint32_t h = (tid * 2654435761u) ^ (fn * 40503u);
+    for (uint32_t k = 0; k < SMP_SLOTS; k++) {
+        smp_e *e = &g_smp[(h + k) % SMP_SLOTS];
+        if (e->n == 0) { e->tid = tid; e->fn = fn; e->n = 1; return; }
+        if (e->tid == tid && e->fn == fn) { e->n++; return; }
+    }
+}
+
+static void smp_report(void) {
+    uint32_t total = g_smp_total;
+    if (total >= 200) {
+        uint32_t tids[32]; uint32_t sums[32]; int nt = 0;
+        for (int i = 0; i < SMP_SLOTS; i++) {
+            if (!g_smp[i].n) continue;
+            int j = 0;
+            while (j < nt && tids[j] != g_smp[i].tid) j++;
+            if (j == nt) { if (nt >= 32) continue; tids[nt] = g_smp[i].tid; sums[nt] = 0; nt++; }
+            sums[j] += g_smp[i].n;
+        }
+        for (int j = 0; j < nt; j++) {
+            if (sums[j] * 20u < total) continue;
+            tm_thread *t = NULL;
+            uint32_t start = 0;
+            if (tm_thread_lookup_tid(tids[j], &t) && t) start = t->start;
+            char line[400]; int n = snprintf(line, sizeof line, "prof thread %u start %08X: %u%% of run time; top functions:", tids[j], start, sums[j] * 100u / total);
+            uint32_t used[4] = {0, 0, 0, 0};
+            for (int r = 0; r < 4; r++) {
+                int best = -1;
+                for (int i = 0; i < SMP_SLOTS; i++) {
+                    if (g_smp[i].tid != tids[j] || !g_smp[i].n) continue;
+                    int taken = 0;
+                    for (int q = 0; q < r; q++) if (used[q] == g_smp[i].fn) taken = 1;
+                    if (taken) continue;
+                    if (best < 0 || g_smp[i].n > g_smp[best].n) best = i;
+                }
+                if (best < 0) break;
+                used[r] = g_smp[best].fn;
+                n += snprintf(line + n, sizeof line - (size_t)n, " %08X %u%%", g_smp[best].fn, g_smp[best].n * 100u / sums[j]);
+            }
+            TM_INFO("%s", line);
+        }
+    }
+    memset(g_smp, 0, sizeof g_smp);
+    g_smp_total = 0;
+}
+
+static void *smp_main(void *arg) {
+    (void)arg;
+    int ticks = 0;
+    for (;;) {
+        usleep(2000);
+        pthread_mutex_lock(&g_tid_mu);
+        for (int i = 0; i < MAX_THREADS; i++) {
+            tm_thread *t = g_threads[i];
+            if (!t || t->exit_code != 259 || !t->cpu) continue;
+            if (*(intptr_t *)&t->cpu->c_host[1] == 0) continue;   /* does not hold the machine */
+            smp_add(t->tid, t->cpu->c_cur_func);
+            g_smp_total++;
+            break;                                                  /* only one thread holds it */
+        }
+        pthread_mutex_unlock(&g_tid_mu);
+        if (++ticks >= 10000) { ticks = 0; smp_report(); }
+    }
+    return NULL;
+}
+
+static void sampler_start(void) {
+    const char *e = getenv("TM_PROFILE");
+    if (e && *e == '0') return;
+    pthread_t t;
+    if (pthread_create(&t, NULL, smp_main, NULL) == 0) pthread_detach(t);
+}
+#else
+static void sampler_start(void) {}
+#endif
+
 void ac_game_register(void);
 #ifdef AC_LAZY_JIT
 #include "ac_jit.h"
@@ -310,6 +398,7 @@ int tm_run(const char *exe_path) {
     tm_machine_lock();
     tm_thread_attach_main(16u << 20);
     watchdog_start();
+    sampler_start();
 #ifdef AC_LAZY_JIT
     {
         /* Apply active Cheat Engine .CT mods BEFORE ac_jit_init so the JIT compiles
