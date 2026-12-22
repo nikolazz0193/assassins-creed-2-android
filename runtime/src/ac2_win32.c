@@ -189,6 +189,9 @@ static void shim_WSAResetEvent(void) {
 }
 static void shim_WSAEventSelect(void) { RET(0, 3); }
 static void shim_WSAWaitForMultipleEvents(void) {
+    uint32_t ms = ARG(3);
+    /* Espera corta: el hilo de red no gira al 100% y la carga no se frena */
+    usleep(ms >= 2 ? 2000u : (ms ? ms * 1000u : 200u));
     RET(258, 5); /* WSA_WAIT_TIMEOUT */
 }
 static void shim_WSASocketA(void) {
