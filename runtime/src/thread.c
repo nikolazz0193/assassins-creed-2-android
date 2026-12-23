@@ -300,14 +300,46 @@ static void watchdog_start(void) {
 }
 
 #ifdef RECOMP_CPU_STRUCT
-/* Sampling profiler of the machine lock holder: every ~2 ms record which guest thread holds the
- * machine and which guest function it is in (c_cur_func, the last function entered). About every
- * 20 s one "prof" line per thread that used at least 5 % of the run time, with its top functions.
+/* Sampling profiler of the machine lock holder. About 100 times per second it signals the guest
+ * thread that holds the machine and records where it is executing (the interrupted program counter,
+ * read in a signal handler). About every 20 s one "prof" line per thread that used at least 5 % of the
+ * run time: its hottest 1 KB code buckets as offsets inside libacrecomp.so (FFFFFFFF = any other
+ * library: DXVK, the GPU driver, libc). Offsets are turned into function names offline.
  * Measurement only. TM_PROFILE=0 turns it off. */
+#include <signal.h>
+#include <ucontext.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
+#ifndef PROF_LIBNAME
+#define PROF_LIBNAME "libacrecomp"
+#endif
 #define SMP_SLOTS 512
+#define SMP_TOP 16
+#define PC_RING 256
 typedef struct { uint32_t tid, fn, n; } smp_e;
 static smp_e g_smp[SMP_SLOTS];
 static uint32_t g_smp_total;
+static volatile uint64_t g_pc_val[PC_RING];
+static volatile uint32_t g_pc_tid[PC_RING];
+static atomic_uint g_pc_head;
+static uint32_t g_pc_tail;
+static volatile uint32_t g_pc_target;
+
+/* Async-signal-safe: only atomics and plain stores. */
+static void pc_handler(int sig, siginfo_t *si, void *ctx) {
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)ctx;
+#if defined(__aarch64__)
+    uint64_t pc = uc->uc_mcontext.pc;
+#elif defined(__x86_64__)
+    uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+#else
+    uint64_t pc = 0; (void)uc;
+#endif
+    uint32_t i = atomic_fetch_add_explicit(&g_pc_head, 1, memory_order_relaxed);
+    g_pc_val[i % PC_RING] = pc;
+    g_pc_tid[i % PC_RING] = g_pc_target;
+}
 
 static void smp_add(uint32_t tid, uint32_t fn) {
     uint32_t h = (tid * 2654435761u) ^ (fn * 40503u);
@@ -330,13 +362,14 @@ static void smp_report(void) {
             sums[j] += g_smp[i].n;
         }
         for (int j = 0; j < nt; j++) {
-            if (sums[j] * 20u < total) continue;
+            if (sums[j] * 100u < total) continue;
             tm_thread *t = NULL;
             uint32_t start = 0;
             if (tm_thread_lookup_tid(tids[j], &t) && t) start = t->start;
-            char line[400]; int n = snprintf(line, sizeof line, "prof thread %u start %08X: %u%% of run time; top functions:", tids[j], start, sums[j] * 100u / total);
-            uint32_t used[4] = {0, 0, 0, 0};
-            for (int r = 0; r < 4; r++) {
+            char line[600];
+            int n = snprintf(line, sizeof line, "prof thread %u start %08X: %u%% of run time (%u samples), hottest 1KB buckets:", tids[j], start, sums[j] * 100u / total, sums[j]);
+            uint32_t used[SMP_TOP]; memset(used, 0, sizeof used);
+            for (int r = 0; r < SMP_TOP; r++) {
                 int best = -1;
                 for (int i = 0; i < SMP_SLOTS; i++) {
                     if (g_smp[i].tid != tids[j] || !g_smp[i].n) continue;
@@ -347,7 +380,7 @@ static void smp_report(void) {
                 }
                 if (best < 0) break;
                 used[r] = g_smp[best].fn;
-                n += snprintf(line + n, sizeof line - (size_t)n, " %08X %u%%", g_smp[best].fn, g_smp[best].n * 100u / sums[j]);
+                n += snprintf(line + n, sizeof line - (size_t)n, " %08X=%u%%", g_smp[best].fn, g_smp[best].n * 100u / sums[j]);
             }
             TM_INFO("%s", line);
         }
@@ -356,22 +389,39 @@ static void smp_report(void) {
     g_smp_total = 0;
 }
 
+static void smp_drain(void) {
+    uint32_t head = atomic_load_explicit(&g_pc_head, memory_order_relaxed);
+    while (g_pc_tail != head) {
+        uint32_t i = g_pc_tail++ % PC_RING;
+        uint64_t pc = g_pc_val[i];
+        uint32_t tid = g_pc_tid[i];
+        uint32_t key = 0xFFFFFFFFu;
+        Dl_info di;
+        if (pc && dladdr((void *)(uintptr_t)pc, &di) && di.dli_fname && strstr(di.dli_fname, PROF_LIBNAME))
+            key = (uint32_t)(((pc - (uint64_t)(uintptr_t)di.dli_fbase) >> 10) << 10);
+        smp_add(tid, key);
+        g_smp_total++;
+    }
+}
+
 static void *smp_main(void *arg) {
     (void)arg;
     int ticks = 0;
     for (;;) {
-        usleep(2000);
+        usleep(10000);
+        pthread_t host = 0; uint32_t tid = 0;
         pthread_mutex_lock(&g_tid_mu);
         for (int i = 0; i < MAX_THREADS; i++) {
             tm_thread *t = g_threads[i];
-            if (!t || t->exit_code != 259 || !t->cpu) continue;
+            if (!t || t->exit_code != 259 || !t->cpu || !t->host) continue;
             if (*(intptr_t *)&t->cpu->c_host[1] == 0) continue;   /* does not hold the machine */
-            smp_add(t->tid, t->cpu->c_cur_func);
-            g_smp_total++;
+            host = t->host; tid = t->tid;
             break;                                                  /* only one thread holds it */
         }
         pthread_mutex_unlock(&g_tid_mu);
-        if (++ticks >= 10000) { ticks = 0; smp_report(); }
+        if (host) { g_pc_target = tid; pthread_kill(host, SIGRTMIN + 4); usleep(500); }
+        smp_drain();
+        if (++ticks >= 2000) { ticks = 0; smp_report(); }
     }
     return NULL;
 }
@@ -379,6 +429,12 @@ static void *smp_main(void *arg) {
 static void sampler_start(void) {
     const char *e = getenv("TM_PROFILE");
     if (e && *e == '0') return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = pc_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGRTMIN + 4, &sa, NULL) != 0) return;
     pthread_t t;
     if (pthread_create(&t, NULL, smp_main, NULL) == 0) pthread_detach(t);
 }

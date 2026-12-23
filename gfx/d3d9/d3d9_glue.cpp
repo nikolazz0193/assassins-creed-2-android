@@ -316,9 +316,9 @@ __attribute__((visibility("hidden"))) recomp_regs_t acD3D9CallBridgeReg(
     }
     const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(l_esp + 4u) + g_mem_base);
     uint32_t count = 0;
-    const uint64_t d3d_t0 = ft_now();
+    static thread_local uint32_t d3d_s1 = 0; const bool d3d_m1 = ((++d3d_s1 & 15u) == 0u); const uint64_t d3d_t0 = d3d_m1 ? ft_now() : 0;
     uint32_t res = dispatchGuestD3D9(kMethodBase + (kind << 12) + (method << 4), args, &count);
-    d3d_account(kind, method, ft_now() - d3d_t0);
+    if (d3d_m1) d3d_account(kind, method, (ft_now() - d3d_t0) << 4); else g_d3d_calls++;
     recomp_regs_t r;
     r.lo = recomp_v4u32{res, l_ecx, l_edx, l_esp + 4u + (count << 2)};
     r.hi = recomp_v4u32{l_ebx, l_esi, l_edi, l_ebp};
@@ -353,9 +353,9 @@ __attribute__((visibility("hidden"))) void acD3D9CallBridge(uint32_t kind, uint3
     recomp_cpu_t* cpu = RECOMP_CPU_GLOBAL;
     const uint32_t* args = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(cpu->c_esp + 4u) + g_mem_base);
     uint32_t count = 0;
-    const uint64_t d3d_t0 = ft_now();
+    static thread_local uint32_t d3d_s2 = 0; const bool d3d_m2 = ((++d3d_s2 & 15u) == 0u); const uint64_t d3d_t0 = d3d_m2 ? ft_now() : 0;
     cpu->c_eax = dispatchGuestD3D9(kMethodBase + (kind << 12) + (method << 4), args, &count);
-    d3d_account(kind, method, ft_now() - d3d_t0);
+    if (d3d_m2) d3d_account(kind, method, (ft_now() - d3d_t0) << 4); else g_d3d_calls++;
     cpu->c_esp += 4u + (count << 2);
 }
 
